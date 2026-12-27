@@ -22,11 +22,18 @@ LABELS = {
     "R": "岩",
     "T": "宝",
     "B": "蓝",
+    "X": "箱",
+    "Z": "箱¹",
     "P": "紫",
     "V": "紫¹",
     "W": "白",
     "S": "白¹",
     "K": "镐",
+    "A": "炸",
+    "F": "炸¹",
+    "J": "钻",
+    "G": "钻¹",
+    "H": "镐²",
     "C": "2",
     "D": "1",
     "Y": "1",
@@ -64,8 +71,13 @@ def marked(img, b, tool=None, pos=None, labels=True):
                     else {
                         "P": "#8e288a",
                         "B": "#1655b4",
+                        "X": "#996000",
                         "V": "#8e288a",
                         "K": "#935606",
+                        "A": "#ac3425",
+                        "F": "#ac3425",
+                        "J": "#17659b",
+                        "G": "#17659b",
                         "S": "#326477",
                         "W": "#326477",
                     }.get(v, "#44584f")
@@ -102,7 +114,7 @@ def summary(events):
     silver = set()
     mode = False
     for e in events:
-        if e["event"] in ("initial", "after", "selected"):
+        if e["event"] in ("initial", "after", "selected", "resumed"):
             mode = bool(e.get("silver"))
         elif e["event"] == "plan":
             plans[e["step"]] = e["tool"]
@@ -125,6 +137,30 @@ def summary(events):
             f"{v} {scaled[k]}" for k, v in NAMES.items()
         )
     return text
+
+
+def replay_entries(events):
+    # 出洞后旧棋盘失效。旧日志缺少返回画面时，尽量使用本步切换道具后的截图。
+    before = None
+    plans = {}
+    after = {}
+    for e in events:
+        kind = e["event"]
+        if kind == "returned":
+            before = None
+        elif kind in ("initial", "resumed", "after"):
+            before = e
+            if kind == "after":
+                after[e["step"]] = e
+        elif kind == "selected":
+            before = e
+            step = e["step"]
+            if step in plans and plans[step][0] is None:
+                plans[step] = (e, plans[step][1])
+        elif kind == "plan":
+            # 同一步可能重选落点，只展示最终计划和它对应的棋盘。
+            plans[e["step"]] = (before, e)
+    return [(frame, plan, after.get(step)) for step, (frame, plan) in plans.items()]
 
 
 def frame_board(e):
@@ -232,14 +268,7 @@ class Review(QDialog):
         self.stats.setText(summary(events))
         self.detail.setText(events[-1].get("message", "没有可回放的样本"))
         self.problem = events[-1].get("message", "")
-        self.entries = []
-        before = None
-        after = {e["step"]: e for e in events if e["event"] == "after"}
-        for e in events:
-            if e["event"] in ("initial", "after"):
-                before = e
-            elif e["event"] == "plan" and before:
-                self.entries.append((before, e, after.get(e["step"])))
+        self.entries = replay_entries(events)
         self.steps.addItems(
             [
                 f"第 {p['step']} 步   ·   {NAMES[p['tool']]}   ·   {p['reason']}"
@@ -260,7 +289,7 @@ class Review(QDialog):
         for j, e in enumerate((before, after)):
             pic = self.images[j]
             if not e:
-                pic.setText("没有操作后画面")
+                pic.setText("没有操作后画面" if j else "没有返回普通矿山后的画面")
                 continue
             path = LOGS / Path(e["image"]).name
             img = cv.imread(str(path)) if path.is_file() else None

@@ -71,6 +71,7 @@ class History:
             pitch=b.pitch,
             selected=b.selected,
             picks=b.picks,
+            toolbar_picks=b.toolbar_picks,
             gold=b.gold,
             drills=b.drills,
             bombs=b.bombs,

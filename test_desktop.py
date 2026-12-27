@@ -23,6 +23,12 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(b.cells[0, 4], "p")
         self.assertEqual(decision(b)[1], "pick")
 
+    def test_separate_reward_colors_are_not_cave(self):
+        # 飞溅紫晶和蓝宝石在不同位置，不能合并成同一洞口。
+        cv.rectangle(self.frame, (80, 720), (110, 750), (251, 125, 180), -1)
+        cv.rectangle(self.frame, (310, 720), (335, 745), (248, 230, 120), -1)
+        self.assertFalse(scan(self.frame).silver)
+
     def test_cave_hint(self):
         cv.rectangle(self.frame, (80, 720), (129, 760), (251, 125, 180), -1)
         cv.rectangle(self.frame, (95, 730), (119, 755), (248, 230, 120), -1)

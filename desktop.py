@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 
 from glass import STYLE, Selector, Switch, backdrop, fit_preview, gem
 from history import LOGS
-from mine import cv, decision, run, scan, screenshot, tool_costs
+from mine import cv, decision, drill_threshold, run, scan, screenshot, tool_costs
 from review import NAMES, Review, marked
 
 
@@ -36,10 +36,15 @@ class Worker(QThread):
         self.serial = serial
         self.steps = steps
         self.stop = Event()
+        self.latest = None
+
+    def preview(self, img, board):
+        # 只保留最新一帧，避免界面忙时排队积压大图。中间帧不计入已确认的操作。
+        self.latest = (img, board)
 
     def run(self):
         try:
-            run(self.serial, self.steps, self.stop, self.frame.emit, self.special)
+            run(self.serial, self.steps, self.stop, self.frame.emit, self.special, self.preview)
             self.result.emit("运行完成" if self.steps else "预览完成")
         except InterruptedError:
             self.result.emit("已停止")
@@ -79,6 +84,9 @@ class Window(QWidget):
         self.timer = QTimer(self)
         self.timer.setInterval(3000)
         self.timer.timeout.connect(self.refresh_preview)
+        self.live_timer = QTimer(self)
+        self.live_timer.setInterval(120)
+        self.live_timer.timeout.connect(self.refresh_live)
         self.pix = None
         layout = QHBoxLayout(self)
         layout.setContentsMargins(18, 18, 20, 18)
@@ -125,6 +133,7 @@ class Window(QWidget):
         self.reason.setWordWrap(True)
         card.addWidget(self.reason)
         self.info = QLabel("青色圆环标出推荐落点", objectName="subtitle")
+        self.info.setWordWrap(True)
         card.addWidget(self.info)
         right.addWidget(panel)
         controls = QFrame(objectName="panel")
@@ -137,8 +146,10 @@ class Window(QWidget):
             box = Switch(NAMES[name])
             if name == "drill":
                 box.setToolTip(
-                    "按三种工具库存调整使用门槛，优先同列紫晶，纯白石要求更高"
+                    "多紫晶至少省 4 镐，单紫晶需搭配白石且至少省 5 镐"
                 )
+            else:
+                box.setToolTip("菱形两格范围内至少两块紫晶，或一块紫晶搭配至少两块白石，至少省 5 镐")
             box.setChecked(True)
             box.toggled.connect(self.redraw_decision)
             self.allowed[name] = box
@@ -210,7 +221,7 @@ class Window(QWidget):
         feed.addWidget(self.log, 1)
         self.auto = Switch("自动刷新")
         self.auto.setChecked(True)
-        self.auto.setToolTip("窗口在前台时每 3 秒只读刷新，不保存截图")
+        self.auto.setToolTip("空闲时前台每 3 秒刷新；挖矿时自动显示实时识别画面")
         self.auto.toggled.connect(self.refresh_preview)
         self.stamp = QLabel("尚无画面", objectName="subtitle")
         row(self.stamp, None, self.auto)
@@ -218,6 +229,24 @@ class Window(QWidget):
         self.reset()
         self.devices()
         self.timer.start()
+
+    def refresh_live(self):
+        if not self.worker or not self.worker.isRunning() or self.isMinimized():
+            return
+        latest = self.worker.latest
+        if latest is None:
+            return
+        img, b = latest
+        if self.frame_data and img is self.frame_data[0]:
+            return
+        # 棋盘变化后及时撤掉旧落点；右侧建议、库存及计数只接受正式报告。
+        tool = pos = None
+        if self.frame_data and self.frame_data[1].cells == b.cells:
+            tool, pos = self.frame_data[2:]
+        self.frame_data = (img, b, tool, pos)
+        self.last_time = QTime.currentTime().toString("HH:mm:ss")
+        self.stamp.setText(f"实时画面  {self.last_time}")
+        self.paint_frame()
 
     def refresh_preview(self):
         if (
@@ -305,7 +334,7 @@ class Window(QWidget):
 
     def note(self, msg):
         self.log.addItem(QTime.currentTime().toString("HH:mm:ss") + "    " + msg)
-        if self.log.count() > 100:
+        if self.log.count() > 1100:
             self.log.takeItem(0)
         self.log.scrollToBottom()
 
@@ -382,6 +411,8 @@ class Window(QWidget):
         self.worker.result.connect(self.result)
         self.worker.finished.connect(self.finished)
         self.worker.start()
+        if steps:
+            self.live_timer.start()
 
     def halt(self):
         if self.worker:
@@ -390,6 +421,7 @@ class Window(QWidget):
             self.cancel.setEnabled(False)
 
     def result(self, msg):
+        self.live_timer.stop()
         self.update_stats()
         self.status.setText(msg.split("，")[0])
         self.status.setProperty("warning", msg.startswith("已暂停"))
@@ -400,6 +432,7 @@ class Window(QWidget):
             self.info.setText("已停止点击，详情见运行记录")
 
     def finished(self):
+        self.live_timer.stop()
         self.worker.deleteLater()
         self.worker = None
         self.cancel.setEnabled(False)
@@ -459,10 +492,19 @@ class Window(QWidget):
                 f"普通镐 {inventory[0]}    金镐 {inventory[1]}    钻头 {inventory[2]}    炸药 {inventory[3]}    ·    允许用金镐"
             )
             self.stock.setToolTip(
-                f"钻头混合矿预计省 {drill} 镐，纯白石多 1 镐。炸药至少 3 块紫晶且预计省 {bomb} 镐。"
+                "？表示库存未确认，不代表没有收获。该道具暂不使用。\n"
+                f"钻头多紫晶需省 {drill_threshold(drill, 2)} 镐，单紫晶搭配白石需省 {drill_threshold(drill, 1)} 镐。"
+                f"炸药需省 {bomb} 镐，至少两块紫晶或一紫两白。纯白石不用特殊道具。"
+            )
+            chests = sum(v in "XxZz" for v in cells)
+            chest_text = f"    ·    宝箱  {chests}" if chests else ""
+            supplies = "".join(
+                f"    ·    {name}格 {count}"
+                for symbols, name in (("JjG", "钻头"), ("AaF", "炸药"))
+                if (count := sum(v in symbols for v in cells))
             )
             self.info.setText(
-                f"可见紫晶  {sum(v in 'PpV' for v in cells)}    ·    白石  {sum(v in 'WwS' for v in cells)}    ·    镐头  {sum(v in 'Kk' for v in cells)}    ·    蓝晶  {sum(v in 'Bb' for v in cells)}    ·    当前  {NAMES[b.selected]}"
+                f"可见紫晶  {sum(v in 'PpV' for v in cells)}    ·    白石  {sum(v in 'WwS' for v in cells)}    ·    镐头  {sum(v in 'KkHh' for v in cells)}    ·    蓝晶  {sum(v in 'Bb' for v in cells)}{chest_text}{supplies}    ·    当前  {NAMES[b.selected]}"
             )
         if tool:
             if b.multiplier > 1:
@@ -474,13 +516,18 @@ class Window(QWidget):
                 hint = "红灯提示附近有宝物  ·  "
             else:
                 hint = ""
-            self.reason.setText(hint + decision(b, self.special())[3])
+            reason = decision(b, self.special())[3]
+            self.reason.setText(hint + reason)
             desc = f"{NAMES[tool]}   ·   第 {pos[1] + 1} 列   ·   " + (
                 f"黄线上方第 {-pos[0]} 格" if pos[0] else "黄线下方"
             )
             self.action.setText(desc)
             if record:
-                self.note(desc)
+                # 重选工具仍属同一步，用已确认步数编号，预览不计步。
+                steps = self.worker.steps if self.worker else 0
+                prefix = f"第 {self.confirmed + 1}/{steps} 步" if steps else "只读预览"
+                detail = f"  ·  {reason}" if tool in ("drill", "bomb") or "补给" in reason else ""
+                self.note(f"{prefix}    {desc}{detail}")
         else:
             self.action.setText("本轮结束" if record else "等待可操作格")
             self.reason.setText("已显示本轮最后一帧，可在样本回放中核对")
